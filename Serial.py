@@ -19,6 +19,7 @@ import time
 import csv
 import threading
 import collections
+import sys
 import serial
 import serial.tools.list_ports
 
@@ -350,39 +351,166 @@ def stream_and_plot(port: str, baudrate: int, log_path: str = "log.csv") -> None
         reader.join(timeout=1.0)
 
 
-def main() -> None:
-    """Main loop: list ports, allow selection, handle refresh/quit, then stream."""
+def gui_select_port(initial_ports: list) -> tuple[str | None, int | None, str | None]:
+    """Display a simple Tkinter GUI to pick a serial port, baudrate and log filename.
+
+    Returns (port_device, baud, log_path) on connect, or (None, None, None) if the user quits.
+    Falls back to terminal selection if Tkinter cannot be imported or if the GUI
+    is closed with the Quit button.
+    """
+    try:
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+    except Exception as e:
+        print(f"Tkinter not available ({e}); falling back to terminal selection.")
+        return None, None, None
+
+    # Build mapping of display->device
+    def build_display_list():
+        ports = find_serial_ports()
+        display = [f"{p.device} - {p.description}" for p in ports]
+        mapping = {display[i]: ports[i].device for i in range(len(ports))}
+        return display, mapping
+
+    root = tk.Tk()
+    root.title("Serial Port Connect")
+
+    tk.Label(root, text="Select serial port:").grid(row=0, column=0, padx=8, pady=4, sticky="w")
+    port_var = tk.StringVar()
+    port_combo = ttk.Combobox(root, textvariable=port_var, width=40, state="readonly")
+    port_combo.grid(row=0, column=1, padx=8, pady=4)
+
+    tk.Label(root, text="Baud rate:").grid(row=1, column=0, padx=8, pady=4, sticky="w")
+    baud_var = tk.StringVar()
+    baud_choices = ["4800", "9600", "19200", "28800", "38400", "57600", "115200"]
+    baud_combo = ttk.Combobox(root, textvariable=baud_var, values=baud_choices, state="readonly")
+    baud_combo.grid(row=1, column=1, padx=8, pady=4)
+    baud_combo.set(str(BAUDRATE))
+
+    tk.Label(root, text="Log filename:").grid(row=2, column=0, padx=8, pady=4, sticky="w")
+    log_var = tk.StringVar()
+    log_entry = tk.Entry(root, textvariable=log_var, width=40)
+    log_entry.grid(row=2, column=1, padx=8, pady=4)
+    log_var.set(str(LOG_PATH))
+
+    # Buttons
+    button_frame = tk.Frame(root)
+    button_frame.grid(row=3, column=0, columnspan=2, pady=8)
+
+    result = {"port": None, "baud": None, "log": None}
+
+    display_list, mapping = build_display_list()
+    port_combo['values'] = display_list
+    if display_list:
+        port_combo.current(0)
+
+    def refresh():
+        nonlocal display_list, mapping
+        display_list, mapping = build_display_list()
+        port_combo['values'] = display_list
+        if display_list:
+            port_combo.current(0)
+        print("Refreshed port list")
+
+    def connect():
+        sel = port_var.get()
+        if not sel:
+            messagebox.showerror("No port", "Please select a serial port.")
+            return
+        device = mapping.get(sel)
+        if not device:
+            messagebox.showerror("Invalid selection", "Selected port not available.")
+            return
+        try:
+            baud = int(baud_var.get())
+        except Exception:
+            messagebox.showerror("Invalid baud", "Please select a valid baud rate.")
+            return
+        logname = log_var.get().strip()
+        if not logname:
+            messagebox.showerror("Invalid log file", "Please enter a log filename.")
+            return
+        result['port'] = device
+        result['baud'] = baud
+        result['log'] = logname
+        print(f"GUI: selected {device} at {baud} baud, logging to '{logname}'")
+        root.quit()
+
+    def do_quit():
+        result['port'] = None
+        result['baud'] = None
+        result['log'] = None
+        root.quit()
+
+    refresh_btn = tk.Button(button_frame, text="Refresh", command=refresh)
+    refresh_btn.pack(side="left", padx=6)
+    connect_btn = tk.Button(button_frame, text="Connect", command=connect)
+    connect_btn.pack(side="left", padx=6)
+    quit_btn = tk.Button(button_frame, text="Quit", command=do_quit)
+    quit_btn.pack(side="left", padx=6)
+
+    # Bind enter on baud combo to connect
+    root.bind('<Return>', lambda e: connect())
+
+    root.mainloop()
+    root.destroy()
+
+    return result['port'], result['baud'], result['log']
+
+
+def terminal_fallback_select() -> tuple[str | None, int | None, str | None]:
+    """Fallback selection using terminal prompts (if GUI not available)."""
     while True:
         ports = find_serial_ports()
         print_ports(ports)
-
         if not ports:
-            # If none found, allow the user to retry or quit
             ans = input("No ports found. Press Enter to retry, or 'q' to quit: ").strip()
-            if ans.lower() == "q":
-                print("No port selected; exiting.")
-                return
-            else:
-                continue
-
+            if ans.lower() == 'q':
+                return None, None, None
+            continue
         selected = choose_port(ports)
         if selected is None:
-            return
-        if selected == "REFRESH":
-            # user chose to refresh the list
-            continue
+            return None, None, None
+        # Ask for baud rate
+        while True:
+            b = input(f"Enter baud rate (4800,9600,19200,28800,38400,57600,115200) [{BAUDRATE}]: ").strip()
+            if not b:
+                baud = BAUDRATE
+                break
+            try:
+                baud = int(b)
+                break
+            except ValueError:
+                print("Invalid baud, try again.")
+        # Ask for log filename
+        lf = input(f"Enter log filename [{LOG_PATH}]: ").strip()
+        if not lf:
+            lf = LOG_PATH
+        return selected, baud, lf
 
-        # At this point we have a selected port name
-        print(f"Port to use: {selected}")
-        # Stream data from the selected port using BAUDRATE defined at the top
+
+def main() -> None:
+    """Main entry: use GUI to select port and baud, fallback to terminal if needed."""
+    while True:
+        ports = find_serial_ports()
+        # Try GUI selection
+        port, baud, logname = gui_select_port(ports)
+        if port is None:
+            # GUI not available or user quit; try terminal fallback
+            port, baud, logname = terminal_fallback_select()
+            if port is None:
+                print("No port selected; exiting.")
+                return
+
+        print(f"Port to use: {port} at {baud} baud, logging to '{logname}'")
+
         try:
-            stream_and_plot(selected, BAUDRATE, LOG_PATH)
+            stream_and_plot(port, baud, logname)
         except KeyboardInterrupt:
-            # Allow user to stop streaming with Ctrl-C; return to port selection
-            print("\nStreaming interrupted by user.")
+            print("\nInterrupted by user; returning to selection.")
             continue
         except Exception as e:
-            print(f"Error during streaming: {e}")
+            print(f"Error during streaming/plotting: {e}")
             continue
 
 
