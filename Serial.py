@@ -230,7 +230,31 @@ def run_plotter(header_fields: list, buffers: list, stop_event: threading.Event)
 
     ax.set_xlabel(header_fields[0])
     ax.set_ylabel("value")
-    ax.legend()
+
+    # Create legend and make entries clickable to show/hide corresponding curves
+    legend = ax.legend()
+    legend_lines = legend.get_lines() if legend else []
+
+    # Make legend items pickable and initialize alpha
+    for legline in legend_lines:
+        legline.set_picker(5)  # 5 points tolerance
+        legline.set_alpha(1.0)
+
+    def _on_pick(event):
+        # Toggle visibility of the corresponding original line
+        legline = event.artist
+        try:
+            idx = legend_lines.index(legline)
+        except ValueError:
+            return
+        origline = lines[idx]
+        vis = not origline.get_visible()
+        origline.set_visible(vis)
+        # Indicate hidden state in legend by lowering alpha
+        legline.set_alpha(1.0 if vis else 0.2)
+        fig.canvas.draw_idle()
+
+    fig.canvas.mpl_connect('pick_event', _on_pick)
 
     # Format x-axis to show human-readable time derived from UNIX seconds
     def _time_formatter(x, pos=None):
