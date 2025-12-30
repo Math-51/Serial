@@ -17,6 +17,8 @@ Requirements:
 from typing import List, Optional, TextIO
 import time
 import csv
+import threading
+import collections
 import serial
 import serial.tools.list_ports
 
@@ -91,29 +93,31 @@ def choose_port(ports: List[serial.tools.list_ports.ListPortInfo]) -> Optional[s
         print("Could not interpret input. Try again.")
 
 
-def stream_serial(port: str, baudrate: int, log_path: str = "log.csv", timeout: float = 1.0) -> None:
-    """Open the serial port, print incoming CSV lines with timestamp, and write to a log CSV.
+# Plotting configuration
+PLOT_BUFFER = 2000  # maximum number of points stored per series
+PLOT_UPDATE_INTERVAL = 0.1  # seconds between plot refreshes
 
-    The log file at `log_path` will be overwritten when the script starts. The
-    first non-empty line received is treated as the CSV header and will be
-    augmented by adding a first column named 'time' (or 'time_pc' if the header
-    already contains a leading 'time' field). Each subsequent data row will be
-    written with the current PC-local UNIX timestamp prepended (seconds.milliseconds).
-    Use Ctrl-C to stop streaming and return to the port selection menu.
+
+def serial_reader(port: str, baudrate: int, log_path: str, header_event: threading.Event, stop_event: threading.Event, header_container: list, buffers_container: list, timeout: float = 1.0) -> None:
+    """Read from serial port, write to CSV log, and append rows to buffers.
+
+    This function runs in a background thread. It writes a CSV file (overwritten
+    at start) and appends incoming numeric values into deques stored in
+    `buffers_container` for plotting. When the header is discovered it is saved
+    into `header_container[0]` and `header_event` is set.
     """
     header_seen = False
     header_line: str | None = None
     header_prefix = "time"
 
     try:
-        # Open (and overwrite) the CSV log file up front so it's truncated each run
         with open(log_path, "w", newline="", encoding="utf-8") as csvfile:
             writer = csv.writer(csvfile)
 
             try:
                 with serial.Serial(port, baudrate, timeout=timeout) as ser:
                     print(f"Opened {port} at {baudrate} baud. Streaming to '{log_path}'. Press Ctrl-C to stop streaming.")
-                    while True:
+                    while not stop_event.is_set():
                         try:
                             raw = ser.readline()
                             if not raw:
@@ -131,9 +135,6 @@ def stream_serial(port: str, baudrate: int, log_path: str = "log.csv", timeout: 
                                 header_line = line
                                 fields = [f.strip() for f in header_line.split(",")]
                                 if fields and fields[0].lower() == "time":
-                                    # Device already provides a 'time' column as first field;
-                                    # to keep PC timestamp without clobbering device column,
-                                    # use a different name.
                                     header_prefix = "time_pc"
                                     print("Note: header already contains 'time'; adding PC timestamp as 'time_pc'.")
                                 else:
@@ -143,10 +144,19 @@ def stream_serial(port: str, baudrate: int, log_path: str = "log.csv", timeout: 
                                 print(",".join(new_header_fields))
                                 writer.writerow(new_header_fields)
                                 csvfile.flush()
+
+                                # Initialize buffers: one deque per column (time + data fields)
+                                buffers = [collections.deque(maxlen=PLOT_BUFFER) for _ in new_header_fields]
+                                buffers_container.append(buffers)
+
+                                # Store header and notify plotter
+                                header_container.append(new_header_fields)
+                                header_event.set()
+
                                 header_seen = True
                                 continue
 
-                            # If device re-sends the header later, print augmented header again (do not rewrite file header)
+                            # If device re-sends the header later, print augmented header again
                             if line == header_line:
                                 print(f"{header_prefix},{line}")
                                 continue
@@ -155,14 +165,27 @@ def stream_serial(port: str, baudrate: int, log_path: str = "log.csv", timeout: 
                             data_fields = [f.strip() for f in line.split(",")]
                             ts = time.time()
                             out_fields = [f"{ts:.3f}"] + data_fields
+
+                            # Print and write to CSV
                             print(",".join(out_fields))
                             writer.writerow(out_fields)
                             csvfile.flush()
 
-                        except KeyboardInterrupt:
-                            # Allow user to stop streaming with Ctrl-C; return to main menu
-                            print("\nStreaming interrupted by user.")
-                            return
+                            # Push numeric values into buffers for plotting
+                            buffers = buffers_container[0]
+                            # First column is timestamp (float)
+                            try:
+                                buffers[0].append(float(f"{ts:.3f}"))
+                            except Exception:
+                                buffers[0].append(float("nan"))
+
+                            # Remaining columns: try to convert to float, else NaN
+                            for i, val in enumerate(data_fields, start=1):
+                                try:
+                                    num = float(val)
+                                except Exception:
+                                    num = float("nan")
+                                buffers[i].append(num)
 
                         except serial.SerialException as e:
                             print(f"Serial error while reading: {e}")
@@ -173,6 +196,128 @@ def stream_serial(port: str, baudrate: int, log_path: str = "log.csv", timeout: 
 
     except Exception as e:
         print(f"Failed to open or write to log file '{log_path}': {e}")
+
+
+def run_plotter(header_fields: list, buffers: list, stop_event: threading.Event) -> None:
+    """Create a live-updating plot for the data in `buffers`.
+
+    `header_fields` is a list of column names where index 0 is 'time' and the
+    following are data series names. `buffers` is a list of deques with the same
+    length as `header_fields`. The function runs in the main thread and returns
+    when `stop_event` is set (e.g., when the user hits Ctrl-C).
+    """
+    # Try to import matplotlib when actually needed; provide user-friendly error
+    try:
+        import matplotlib.pyplot as plt
+        import matplotlib.dates as mdates
+        from matplotlib.ticker import FuncFormatter
+        from datetime import datetime
+    except Exception as e:
+        print(f"Matplotlib is required for plotting but could not be imported: {e}")
+        return
+
+    plt.ion()
+    fig, ax = plt.subplots()
+
+    series_names = header_fields[1:]
+    num_series = len(series_names)
+
+    # Prepare line objects for each series
+    lines = []
+    for name in series_names:
+        line_obj, = ax.plot([], [], label=name)
+        lines.append(line_obj)
+
+    ax.set_xlabel(header_fields[0])
+    ax.set_ylabel("value")
+    ax.legend()
+
+    # Format x-axis to show human-readable time derived from UNIX seconds
+    def _time_formatter(x, pos=None):
+        # Convert matplotlib date number to datetime and format to HH:MM:SS.mmm
+        dt = mdates.num2date(x)
+        return dt.strftime('%H:%M:%S.%f')[:-3]
+
+    ax.xaxis.set_major_formatter(FuncFormatter(_time_formatter))
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+    fig.autofmt_xdate()
+    fig.tight_layout()
+
+    try:
+        while not stop_event.is_set():
+            xs = list(buffers[0])
+            if xs:
+                # Update each series
+                for i in range(num_series):
+                    ys = list(buffers[i + 1])
+                    # Truncate or pad ys to match xs length
+                    if len(ys) != len(xs):
+                        # If lengths mismatch, align to most recent values
+                        minlen = min(len(xs), len(ys))
+                        xs_plot = xs[-minlen:]
+                        ys_plot = ys[-minlen:]
+                    else:
+                        xs_plot = xs
+                        ys_plot = ys
+
+                    # Convert UNIX epoch seconds into matplotlib date numbers for plotting
+                    try:
+                        xnum = mdates.epoch2num(xs_plot)
+                    except Exception:
+                        # Fallback: convert using datetime
+                        xnum = [mdates.date2num(datetime.fromtimestamp(x)) for x in xs_plot]
+
+                    lines[i].set_data(xnum, ys_plot)
+
+                # Autoscale
+                ax.relim()
+                ax.autoscale_view()
+                plt.draw()
+            plt.pause(PLOT_UPDATE_INTERVAL)
+    except KeyboardInterrupt:
+        # User stopped plotting
+        stop_event.set()
+    finally:
+        plt.ioff()
+        plt.close(fig)
+
+
+def stream_and_plot(port: str, baudrate: int, log_path: str = "log.csv") -> None:
+    """High-level function to stream serial data, log to CSV, and plot live."""
+    header_event = threading.Event()
+    stop_event = threading.Event()
+    header_container: list = []  # will hold the header list at index 0
+    buffers_container: list = []  # will hold one element: list of buffers
+
+    reader = threading.Thread(target=serial_reader, args=(port, baudrate, log_path, header_event, stop_event, header_container, buffers_container), daemon=True)
+    reader.start()
+
+    # Wait for header or until user interrupts
+    try:
+        if not header_event.wait(timeout=10.0):
+            print("No header detected within 10s. Waiting for data; plotting will start when header arrives.")
+            # Wait indefinitely until header or stop
+            while not header_event.is_set() and reader.is_alive():
+                time.sleep(0.1)
+
+        if not header_container:
+            print("No header received; nothing to plot. Returning to port selection.")
+            stop_event.set()
+            reader.join(timeout=1.0)
+            return
+
+        header_fields = header_container[0]
+        buffers = buffers_container[0]
+
+        # Run plotter in main thread (blocking until stop_event set)
+        run_plotter(header_fields, buffers, stop_event)
+
+    except KeyboardInterrupt:
+        print("\nPlotting interrupted by user.")
+        stop_event.set()
+    finally:
+        stop_event.set()
+        reader.join(timeout=1.0)
 
 
 def main() -> None:
@@ -201,7 +346,7 @@ def main() -> None:
         print(f"Port to use: {selected}")
         # Stream data from the selected port using BAUDRATE defined at the top
         try:
-            stream_serial(selected, BAUDRATE, LOG_PATH)
+            stream_and_plot(selected, BAUDRATE, LOG_PATH)
         except KeyboardInterrupt:
             # Allow user to stop streaming with Ctrl-C; return to port selection
             print("\nStreaming interrupted by user.")
