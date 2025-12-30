@@ -30,8 +30,6 @@ LOG_PATH = "log.csv"
 # Example: 1700000000.123
 # To change the format, adjust how timestamps are formatted in stream_serial
 
-# Set the baud rate your device uses here (edit this value directly):
-BAUDRATE = 115200  # e.g., 9600, 19200, 115200
 # ---------------------------------------------
 
 
