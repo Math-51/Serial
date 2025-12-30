@@ -252,6 +252,12 @@ def run_plotter(header_fields: list, buffers: list, stop_event: threading.Event)
         origline.set_visible(vis)
         # Indicate hidden state in legend by lowering alpha
         legline.set_alpha(1.0 if vis else 0.2)
+        # Recompute axis limits using only visible artists, then redraw
+        try:
+            ax.relim(visible_only=True)
+            ax.autoscale_view()
+        except Exception:
+            pass
         fig.canvas.draw_idle()
 
     fig.canvas.mpl_connect('pick_event', _on_pick)
@@ -293,8 +299,8 @@ def run_plotter(header_fields: list, buffers: list, stop_event: threading.Event)
 
                     lines[i].set_data(xnum, ys_plot)
 
-                # Autoscale
-                ax.relim()
+                # Autoscale only using visible lines
+                ax.relim(visible_only=True)
                 ax.autoscale_view()
                 plt.draw()
             plt.pause(PLOT_UPDATE_INTERVAL)
